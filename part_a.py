@@ -168,9 +168,32 @@ def getUnAssignedVariable(roster, valid_cnt, N, D):
 
     return best_i, best_j
 
-def getOrderedDomain(valid_shifts):
+def getOrderedDomain(valid_shifts, daily_cnts, j, m, a, e, days):
+    # LCV: H4 is an exact cover, so rank a value by how much of day j's
+    # outstanding requirement it closes, and break ties by how much of the
+    # K budget it costs. isValid has already dropped anything that overshoots.
+    need_M = m - (daily_cnts[j]['M'] + daily_cnts[j]['B'])
+    need_A = a - (daily_cnts[j]['A'] + daily_cnts[j]['B'])
+    need_E = e - daily_cnts[j]['E']
+    need = {'M': need_M, 'A': need_A, 'E': need_E}
+    needs_b = days[j] == 'S' and daily_cnts[j]['B'] == 0
     priority = {'B': 0, 'M': 1, 'A': 2, 'E': 3, 'R': 4}
-    return sorted(valid_shifts, key=lambda val: priority.get(val, 5))
+
+    def rank(shift):
+        if shift == 'B':
+            # 'B' closes a morning and an afternoon with one cell, so it is the
+            # cheapest cover when the day still needs both. It costs two shifts
+            # of the K budget though, hence the higher tie-break.
+            covers = (1 if need_M > 0 else 0) + (1 if need_A > 0 else 0)
+            return (0 if needs_b else -covers, 2, priority[shift])
+        if shift == 'R':
+            # Rest closes nothing, so it goes last unless the day is already full
+            if need_M <= 0 and need_A <= 0 and need_E <= 0:
+                return (0, 0, priority[shift])
+            return (1, 0, priority[shift])
+        return (-1 if need[shift] > 0 else 1, 1, priority[shift])
+
+    return sorted(valid_shifts, key=rank)
 
 def recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, valid_cnt, max_shifts, m, a, e, N, D, days, Ns, leaves):
     i, j = getUnAssignedVariable(roster, valid_cnt, N, D)
@@ -198,7 +221,7 @@ def recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, b_capable, free
     # restores it, so these values stay valid without re-checking them.
     valid_shifts = getValidShifts(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, j, max_shifts, m, a, e, N, D, days, Ns)
 
-    for shift in getOrderedDomain(valid_shifts):
+    for shift in getOrderedDomain(valid_shifts, daily_cnts, j, m, a, e, days):
         assignShift(roster, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, domains, Ns, i, j, shift)
         refreshValidCnts(valid_cnt, roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, j, max_shifts, m, a, e, N, D, days, Ns)
         result = recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, valid_cnt, max_shifts, m, a, e, N, D, days, Ns, leaves)
