@@ -514,14 +514,56 @@ def place_ok(prev, v, nxt):
     return True
 
 
-def hill_climb(roster, N, D, Ns, K, leaves, deadline, seed=0xC0FFEE):
+def lower_bound(N, D, m, a, e, K):
+    """An admissible lower bound on the soft cost of any valid roster.
+
+    The soft cost equals sum_i (cM-cA)^2 + (cA-cE)^2 + (cM-cE)^2, and the column
+    totals are pinned by H4 no matter how the roster is built: there are always
+    TM = m*D mornings, TA = a*D afternoons and TE = e*D evenings in total (a B
+    is one of each). For integers with a fixed sum the sum of squares is least
+    when they are spread as evenly as possible, which bounds each of the three
+    pairwise terms from below. When K < 3 there is a second bound: no nurse can
+    reach a balanced (k,k,k) with k>0, so every working nurse costs at least 2
+    and at least ceil(U/K) nurses must work. The tighter (larger) bound wins.
+
+    Because it is a true lower bound, a roster whose cost equals it is provably
+    optimal, so the search can stop the moment it gets there.
+    """
+    if N <= 0:
+        return 0
+    TM, TA, TE = m * D, a * D, e * D
+
+    def even_sq(diff):
+        s = diff if diff >= 0 else -diff
+        b, r = divmod(s, N)
+        return (N - r) * b * b + r * (b + 1) * (b + 1)
+
+    lb = even_sq(TM - TA) + even_sq(TA - TE) + even_sq(TM - TE)
+
+    if 0 < K < 3:
+        units = TM + TA + TE
+        workers = -(-units // K)          # ceil(units / K)
+        kb = 2 * workers
+        if kb > lb:
+            lb = kb
+    return lb
+
+
+def hill_climb(roster, N, D, Ns, K, leaves, deadline, lb=0, seed=0xC0FFEE):
     """Improve a valid roster in place; return the best roster found.
 
-    Stochastic hill climbing over same-day swaps. Each step picks a random day
-    and nurse, then greedily takes the best cost-reducing swap for that nurse on
-    that day. Plateaus are crossed with occasional equal-cost moves, and when
-    the search stalls it kicks back to the best roster and perturbs it a little
-    (an iterated-local-search restart) so it never gets trapped.
+    Stochastic hill climbing over same-day swaps. Each step picks a nurse with a
+    tournament biased towards the most imbalanced one (that is where a swap can
+    remove the most cost), then greedily takes the best cost-reducing swap for
+    that nurse on one of its days. Plateaus are crossed with occasional
+    equal-cost moves, and when the search stalls it kicks back to the best
+    roster and perturbs it a little (an iterated-local-search restart).
+
+    It stops early the instant the cost reaches the admissible lower bound lb
+    (provably optimal), or after a long, well-diversified spell with no
+    improvement; otherwise it runs to the deadline. Runtime is only the Part B
+    tie-break, so stopping short of the deadline is only ever done when staying
+    would almost certainly not lower the (primary) cost.
     """
     if N == 0 or D == 0:
         return roster
@@ -551,8 +593,10 @@ def hill_climb(roster, N, D, Ns, K, leaves, deadline, seed=0xC0FFEE):
                 cM[i] += 1
                 cA[i] += 1
 
-    # Nurses that may be swapped on a given day (leave cells are pinned to R).
+    # Nurses that may be swapped on a given day, and the days each nurse is free
+    # to be swapped on (leave cells are pinned to R and never touched).
     day_nurses = [[i for i in range(N) if not leave[i][j]] for j in range(D)]
+    nurse_days = [[j for j in range(D) if not leave[i][j]] for i in range(N)]
 
     def h5_ok(i, j, v):
         """H5 for nurse i if day j is set to the working shift v.
@@ -644,26 +688,62 @@ def hill_climb(roster, N, D, Ns, K, leaves, deadline, seed=0xC0FFEE):
     best_cA = cA[:]
     best_cE = cE[:]
 
+    # The cost can never drop below an admissible lower bound, so reaching it
+    # proves optimality and there is nothing left to gain by searching. A bound
+    # above the current cost would be a bug, so in that case ignore it.
+    if lb > best:
+        lb = 0
+
+    now = time.perf_counter()
+    if best <= lb or now >= deadline:
+        return best_roster
+
+    # Only nurses with at least one non-leave day can take part in a swap.
+    active = [i for i in range(N) if nurse_days[i]]
+    if len(active) < 2:
+        return best_roster
+    na = len(active)
+
     P_SIDE = 0.25                       # chance of taking an equal-cost move
     KICK_AFTER = max(120, 10 * N)       # stalled steps before a perturbation
+    TOURN = 3                           # how hard to bias i1 towards imbalance
+    KICK_STOP = 40                      # idle kicks required before giving up
+    # Only abandon the deadline after a long, well-diversified dry spell: cost
+    # is primary and runtime is a mere tie-break, so this stays conservative.
+    # Lower the 0.4 to reclaim more runtime, raise it to protect cost harder.
+    stall_limit = max(2.0, 0.4 * (deadline - START))
+    last_improve = now
+    kicks_idle = 0
     fails = 0
     counter = 0
 
-    if best == 0 or time.perf_counter() >= deadline:
-        return best_roster
-
     while True:
         counter += 1
-        if counter % 256 == 0 and time.perf_counter() > deadline:
-            break
+        if counter % 128 == 0:
+            now = time.perf_counter()
+            if now > deadline:
+                break
+            if now - last_improve > stall_limit and kicks_idle >= KICK_STOP:
+                break
 
-        j = randrange(D)
+        # Pick the nurse to rebalance with a tournament biased towards the most
+        # imbalanced nurse, since that is where a swap can shed the most cost.
+        i1 = active[randrange(na)]
+        f1 = cost_of(cM[i1], cA[i1], cE[i1])
+        for _ in range(TOURN - 1):
+            c = active[randrange(na)]
+            fc = cost_of(cM[c], cA[c], cE[c])
+            if fc > f1:
+                i1, f1 = c, fc
+
+        djs = nurse_days[i1]
+        j = djs[randrange(len(djs))]
         pool = day_nurses[j]
         if len(pool) < 2:
+            fails += 1
             continue
-        i1 = pool[randrange(len(pool))]
 
-        # Greedy: the most cost-reducing feasible swap for this nurse today.
+        # Greedy: the most cost-reducing feasible swap for i1 on this day.
         best_d = 0
         best_i2 = -1
         side_i2 = -1
@@ -690,7 +770,9 @@ def hill_climb(roster, N, D, Ns, K, leaves, deadline, seed=0xC0FFEE):
                 best_cM[:] = cM
                 best_cA[:] = cA
                 best_cE[:] = cE
-                if best == 0:
+                last_improve = time.perf_counter()
+                kicks_idle = 0
+                if best <= lb:
                     break
         elif side_i2 >= 0 and random_() < P_SIDE:
             do_swap(i1, side_i2, j)
@@ -727,6 +809,7 @@ def hill_climb(roster, N, D, Ns, K, leaves, deadline, seed=0xC0FFEE):
                 cur += d
                 done += 1
             fails = 0
+            kicks_idle += 1
 
     return best_roster
 
@@ -758,8 +841,11 @@ if __name__ == '__main__':
     N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves = parse_input(sys.argv[1])
     output_file = sys.argv[2]
 
-    # Hold back a little of T for writing the JSON, exactly as part_a does.
-    deadline = START + T - min(1.0, max(0.2, 0.02 * T))
+    # Hold back a slice of T so the JSON is always written before the budget
+    # runs out. The reserve is generous: even the largest roster (N*D <= 1500
+    # short keys) is written in a few milliseconds, and the deadline is checked
+    # often inside the search, so overrunning it is not a risk.
+    deadline = START + T - min(1.0, max(0.3, 0.02 * T))
 
     try:
         roster = solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves,
@@ -768,8 +854,10 @@ if __name__ == '__main__':
         roster = None
 
     if roster:
+        lb = lower_bound(N, D, m, a, e, max_shifts)
         try:
-            roster = hill_climb(roster, N, D, Ns, max_shifts, leaves, deadline)
+            roster = hill_climb(roster, N, D, Ns, max_shifts, leaves, deadline,
+                                lb=lb)
         except Exception:
             # Any failure here still leaves a valid (if unoptimised) roster,
             # because every swap applied so far preserved all hard constraints.
