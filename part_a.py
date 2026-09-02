@@ -1,5 +1,15 @@
 import sys 
 import csv
+import time
+
+# Wall clock starts when the program is loaded, so reading the input counts
+# against the budget T just like the search does.
+START = time.perf_counter()
+
+class SearchTimeout(Exception):
+    # Raised to unwind the search when the budget T runs out. None already means
+    # "this branch failed", so a timeout needs a signal of its own.
+    pass
 
 def parse_input(input_csv):
     with open(input_csv, 'r') as f:
@@ -195,7 +205,12 @@ def getOrderedDomain(valid_shifts, daily_cnts, j, m, a, e, days):
 
     return sorted(valid_shifts, key=rank)
 
-def recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, valid_cnt, max_shifts, m, a, e, N, D, days, Ns, leaves):
+def recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, valid_cnt, max_shifts, m, a, e, N, D, days, Ns, leaves, deadline):
+    # A node costs roughly (N + D) * 5 isValid calls, so one clock read per node
+    # is well under a percent of the work and needs no counter to amortise it.
+    if time.perf_counter() > deadline:
+        raise SearchTimeout()
+
     i, j = getUnAssignedVariable(roster, valid_cnt, N, D)
     if i is None:
         # Base case: all variables assigned. Verify H4 (exact match) and H7.
@@ -224,7 +239,7 @@ def recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, b_capable, free
     for shift in getOrderedDomain(valid_shifts, daily_cnts, j, m, a, e, days):
         assignShift(roster, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, domains, Ns, i, j, shift)
         refreshValidCnts(valid_cnt, roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, j, max_shifts, m, a, e, N, D, days, Ns)
-        result = recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, valid_cnt, max_shifts, m, a, e, N, D, days, Ns, leaves)
+        result = recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, valid_cnt, max_shifts, m, a, e, N, D, days, Ns, leaves, deadline)
         if result is not None:
             return result  # Found a valid assignment
         unAssignShift(roster, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, domains, Ns, i, j, shift)  # Backtrack
@@ -235,6 +250,13 @@ def recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, b_capable, free
     return None  # No valid assignment found
 
 def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
+    # The search recurses once per cell, so a 50 x 30 roster needs 1500 frames
+    # against Python's default limit of 1000.
+    sys.setrecursionlimit(max(1000, N * D + 1000))
+
+    # Keep a little of T back so there is always time to write the JSON out.
+    deadline = START + T - min(1.0, max(0.2, 0.02 * T))
+
     roster = [[None for _ in range(D)] for _ in range(N)]
     domains = [[{'M', 'A', 'E', 'R', 'B'} for _ in range(D)] for _ in range(N)]
 
@@ -290,8 +312,13 @@ def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
             return {}
 
     # Run the backtracking search
-    res_roster = recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, valid_cnt, max_shifts, m, a, e, N, D, days, Ns, leaves)
-    
+    try:
+        res_roster = recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, valid_cnt, max_shifts, m, a, e, N, D, days, Ns, leaves, deadline)
+    except SearchTimeout:
+        # A partial roster breaks the hard constraints, so it is worth nothing
+        # here. An empty result is the only valid answer we can still give.
+        return {}
+
     if res_roster is None:
         return {}
         
@@ -309,8 +336,13 @@ if __name__ == '__main__':
     N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves = parse_input(sys.argv[1])
     output_file = sys.argv[2]
 
-    res = solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves)
-    
+    # Whatever goes wrong, a well formed JSON file still has to reach the disk:
+    # an empty roster scores nothing, but a missing file cannot even be read.
+    try:
+        res = solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves)
+    except Exception:
+        res = {}
+
     with open(output_file, 'w') as f:
         json.dump(res, f, indent=4)
 
