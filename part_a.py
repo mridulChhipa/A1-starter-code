@@ -106,11 +106,23 @@ def isValid(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_wo
 
     # H5: Rolling 6-Day window (Every window of 6 consecutive days must contain at least one rest 'R')
     if shift != 'R':
-        for start_day in range(max(0, j - 5), min(D - 5, j + 1)):
-            window = [shift if d == j else roster[i][d] for d in range(start_day, start_day + 6)]
-            # If all 6 days in this window are assigned and none of them are 'R', it's invalid
-            if all(d_val is not None and d_val != 'R' for d_val in window):
+        # Only the run of working days through day j can grow here, so walk out
+        # from j instead of rebuilding every window that covers it. A six day
+        # window with no rest fits inside that run exactly when it reaches 6.
+        row = roster[i]
+        run = 1
+        d = j - 1
+        while d >= 0 and row[d] is not None and row[d] != 'R':
+            run += 1
+            if run >= 6:
                 return False
+            d -= 1
+        d = j + 1
+        while d < D and row[d] is not None and row[d] != 'R':
+            run += 1
+            if run >= 6:
+                return False
+            d += 1
 
     # Day-j state as it would stand after this assignment.
     new_M = curr_M + (1 if shift in {'M', 'B'} else 0)
@@ -150,13 +162,24 @@ def getValidShifts(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt,
     return [shift for shift in domains[i][j]
             if isValid(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, j, shift, max_shifts, m, a, e, N, D, days, Ns)]
 
-def refreshValidCnts(valid_cnt, roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, j, max_shifts, m, a, e, N, D, days, Ns):
+def refreshValidCnts(valid_cnt, roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, j, shift, max_shifts, m, a, e, N, D, days, Ns):
     # isValid reads only nurse i's row (shift_cnts, adjacency, the H5 window) and
     # day j's column (daily_cnts, b_capable, free_cnt), so assigning (i, j) can
     # only change the counts of that row and that column. Everything else stands.
-    for y in range(D):
-        if roster[i][y] is None:
-            valid_cnt[i][y] = len(getValidShifts(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, y, max_shifts, m, a, e, N, D, days, Ns))
+    if shift == 'R':
+        # A rest is inert for the rest of the row: it leaves shift_cnts alone, an
+        # 'R' neighbour fails none of H2/H3/H6, and the H5 walk already stopped at
+        # the unassigned cell exactly as it stops at a rest. So no other cell in
+        # this row can have changed and only day j's column needs rechecking.
+        if not can_work[i][j]:
+            # A leave cell only ever holds 'R'. It is not counted in free_cnt and
+            # never carried a 'B', so this assignment moved nothing at all.
+            return
+    else:
+        for y in range(D):
+            if roster[i][y] is None:
+                valid_cnt[i][y] = len(getValidShifts(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, y, max_shifts, m, a, e, N, D, days, Ns))
+
     for x in range(N):
         if roster[x][j] is None:
             valid_cnt[x][j] = len(getValidShifts(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, x, j, max_shifts, m, a, e, N, D, days, Ns))
@@ -238,14 +261,14 @@ def recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, b_capable, free
 
     for shift in getOrderedDomain(valid_shifts, daily_cnts, j, m, a, e, days):
         assignShift(roster, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, domains, Ns, i, j, shift)
-        refreshValidCnts(valid_cnt, roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, j, max_shifts, m, a, e, N, D, days, Ns)
+        refreshValidCnts(valid_cnt, roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, j, shift, max_shifts, m, a, e, N, D, days, Ns)
         result = recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, valid_cnt, max_shifts, m, a, e, N, D, days, Ns, leaves, deadline)
         if result is not None:
             return result  # Found a valid assignment
         unAssignShift(roster, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, domains, Ns, i, j, shift)  # Backtrack
         # Deeper levels restore what they touched, so undoing this row and
         # column from the recovered state is enough to rewind valid_cnt.
-        refreshValidCnts(valid_cnt, roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, j, max_shifts, m, a, e, N, D, days, Ns)
+        refreshValidCnts(valid_cnt, roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, j, shift, max_shifts, m, a, e, N, D, days, Ns)
 
     return None  # No valid assignment found
 

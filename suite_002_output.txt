@@ -1,0 +1,27 @@
+A suite_002/test1.csv: FAIL objective=None seconds=19.6442
+A suite_002/test10.csv: PASS objective=894 seconds=0.3198
+A suite_002/test11.csv: PASS objective=540 seconds=0.2452
+A suite_002/test12.csv: PASS objective=768 seconds=0.2877
+A suite_002/test13.csv: PASS objective=718 seconds=0.2348
+A suite_002/test14.csv: FAIL objective=None seconds=19.6397
+A suite_002/test15.csv: PASS objective=320 seconds=0.3205
+A suite_002/test16.csv: FAIL objective=None seconds=19.6471
+A suite_002/test17.csv: PASS objective=764 seconds=0.1712
+A suite_002/test18.csv: PASS objective=1710 seconds=0.2516
+A suite_002/test19.csv: FAIL objective=None seconds=19.6501
+A suite_002/test2.csv: PASS objective=866 seconds=0.2135
+A suite_002/test20.csv: PASS objective=430 seconds=0.2267
+A suite_002/test21.csv: PASS objective=296 seconds=0.2696
+A suite_002/test22.csv: PASS objective=698 seconds=0.2144
+A suite_002/test23.csv: PASS objective=188 seconds=0.1481
+A suite_002/test24.csv: PASS objective=1000 seconds=0.1454
+A suite_002/test3.csv: FAIL objective=None seconds=19.6537
+A suite_002/test4.csv: FAIL objective=None seconds=19.6460
+A suite_002/test5.csv: PASS objective=1296 seconds=0.3867
+A suite_002/test6.csv: PASS objective=760 seconds=0.2896
+A suite_002/test7.csv: PASS objective=634 seconds=0.1824
+A suite_002/test8.csv: FAIL objective=None seconds=19.6519
+A suite_002/test9.csv: PASS objective=610 seconds=0.3402
+Summary: 17/24 runs passed
+Verdicts: MATCHED=0 MORE OPTIMAL=0 SUBOPTIMAL=0 PASS=17 FAIL=7
+Total time: 141.7803 seconds
