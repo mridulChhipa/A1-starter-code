@@ -1,22 +1,35 @@
-import sys 
+import sys
 import csv
 import time
+import random
 
 # Wall clock starts when the program is loaded, so reading the input counts
 # against the budget T just like the search does.
 START = time.perf_counter()
 
+# Shift bits, so a nurse's legal shifts for a day fit in one integer.
+M_BIT, A_BIT, E_BIT, B_BIT = 1, 2, 4, 8
+BIT = {'M': M_BIT, 'A': A_BIT, 'E': E_BIT, 'B': B_BIT}
+# Roles in the order the day's demand tuple uses: B, M, A, E.
+ROLE_BIT = (B_BIT, M_BIT, A_BIT, E_BIT)
+
+
 class SearchTimeout(Exception):
-    # Raised to unwind the search when the budget T runs out. None already means
-    # "this branch failed", so a timeout needs a signal of its own.
+    # Raised to unwind the search when the budget T runs out.
     pass
+
+
+class Restart(Exception):
+    # Raised when an attempt has backtracked more than its budget allows. The
+    # greedy is re-run from day 0 with fresh randomisation instead.
+    pass
+
 
 def parse_input(input_csv):
     with open(input_csv, 'r') as f:
         reader = csv.DictReader(f)
         row = next(reader)
-        print(row)
-    
+
         N = int(row['N'])
         D = int(row['D'])
         N_s = int(row['N_s'])
@@ -30,331 +43,332 @@ def parse_input(input_csv):
         leaves = row['leaves']
     return N, D, N_s, N_g, m, a, e, T, days, max_shifts, leaves
 
-def assignShift(roster, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, domains, Ns, i, j, shift):
-    roster[i][j] = shift
-    daily_cnts[j][shift] += 1
-
-    if shift != 'R':
-        shift_cnts[i] += 1
-    if shift == 'B':
-        shift_cnts[i] += 1
-
-    # The cell is no longer a candidate to carry day j's mandatory 'B'.
-    if i < Ns and 'B' in domains[i][j]:
-        b_capable[j] -= 1
-    if can_work[i][j]:
-        free_cnt[j] -= 1
-
-def unAssignShift(roster, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, domains, Ns, i, j, shift):
-    roster[i][j] = None
-    daily_cnts[j][shift] -= 1
-
-    if shift != 'R':
-        shift_cnts[i] -= 1
-    if shift == 'B':
-        shift_cnts[i] -= 1
-
-    if i < Ns and 'B' in domains[i][j]:
-        b_capable[j] += 1
-    if can_work[i][j]:
-        free_cnt[j] += 1
-
-def isValid(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, j, shift, max_shifts, m, a, e, N, D, days, Ns):
-    # H8: Check K-limit (max_shifts per nurse)
-    cost = 0
-    if shift != 'R':
-        cost = 2 if shift == 'B' else 1
-    if shift_cnts[i] + cost > max_shifts:
-        return False
-
-    # H4: Check daily shift limits (taking into account that 'B' covers both 1 'M' and 1 'A')
-    curr_M = daily_cnts[j]['M'] + daily_cnts[j]['B']
-    curr_A = daily_cnts[j]['A'] + daily_cnts[j]['B']
-    curr_E = daily_cnts[j]['E']
-
-    if shift == 'M' and curr_M + 1 > m:
-        return False
-    if shift == 'A' and curr_A + 1 > a:
-        return False
-    if shift == 'E' and curr_E + 1 > e:
-        return False
-    if shift == 'B' and (curr_M + 1 > m or curr_A + 1 > a):
-        return False
-
-    # Check previous day (j - 1) constraints if j > 0
-    if j > 0 and roster[i][j - 1] is not None:
-        prev = roster[i][j - 1]
-        # H2: No morning shift ('M', 'B') followed by another morning shift ('M', 'B')
-        if shift in {'M', 'B'} and prev in {'M', 'B'}:
-            return False
-        # H3: An evening ('E') may not be followed by a morning shift ('M', 'B')
-        if shift in {'M', 'B'} and prev == 'E':
-            return False
-        # H6: A B shift may only be followed by R or E
-        if prev == 'B' and shift not in {'R', 'E'}:
-            return False
-
-    # Check next day (j + 1) constraints if j + 1 < D and already assigned
-    if j + 1 < D and roster[i][j + 1] is not None:
-        nxt = roster[i][j + 1]
-        if shift in {'M', 'B'} and nxt in {'M', 'B'}:
-            return False
-        if shift == 'E' and nxt in {'M', 'B'}:
-            return False
-        if shift == 'B' and nxt not in {'R', 'E'}:
-            return False
-
-    # H5: Rolling 6-Day window (Every window of 6 consecutive days must contain at least one rest 'R')
-    if shift != 'R':
-        # Only the run of working days through day j can grow here, so walk out
-        # from j instead of rebuilding every window that covers it. A six day
-        # window with no rest fits inside that run exactly when it reaches 6.
-        row = roster[i]
-        run = 1
-        d = j - 1
-        while d >= 0 and row[d] is not None and row[d] != 'R':
-            run += 1
-            if run >= 6:
-                return False
-            d -= 1
-        d = j + 1
-        while d < D and row[d] is not None and row[d] != 'R':
-            run += 1
-            if run >= 6:
-                return False
-            d += 1
-
-    # Day-j state as it would stand after this assignment.
-    new_M = curr_M + (1 if shift in {'M', 'B'} else 0)
-    new_A = curr_A + (1 if shift in {'A', 'B'} else 0)
-    new_E = curr_E + (1 if shift == 'E' else 0)
-    b_left = b_capable[j] - (1 if (i < Ns and 'B' in domains[i][j]) else 0)
-
-    # H7 lookahead: a surgical day must still be able to receive a 'B'.
-    # Reject as soon as this assignment makes that impossible, rather than
-    # waiting until every cell is filled.
-    if days[j] == 'S' and daily_cnts[j]['B'] == 0 and shift != 'B':
-        # 'B' consumes one morning and one afternoon slot, so both must remain.
-        if new_M >= m or new_A >= a:
-            return False
-        # Some unassigned surgical nurse must still have 'B' available.
-        if b_left == 0:
-            return False
-
-    # H4 lookahead: H4 is an exact cover, so the cells still free on day j must
-    # be enough to close the outstanding M/A/E deficit. Without this the search
-    # fills the whole grid before noticing a day was left understaffed.
-    need_M = m - new_M
-    need_A = a - new_A
-    need_E = e - new_E
-    # One 'B' covers a morning and an afternoon at the cost of a single cell,
-    # so it is the cheapest way to absorb both deficits when still available.
-    if b_left > 0:
-        min_cells = max(need_M, need_A) + need_E
-    else:
-        min_cells = need_M + need_A + need_E
-    if free_cnt[j] - (1 if can_work[i][j] else 0) < min_cells:
-        return False
-
-    return True
-
-def getValidShifts(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, j, max_shifts, m, a, e, N, D, days, Ns):
-    return [shift for shift in domains[i][j]
-            if isValid(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, j, shift, max_shifts, m, a, e, N, D, days, Ns)]
-
-def refreshValidCnts(valid_cnt, roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, j, shift, max_shifts, m, a, e, N, D, days, Ns):
-    # isValid reads only nurse i's row (shift_cnts, adjacency, the H5 window) and
-    # day j's column (daily_cnts, b_capable, free_cnt), so assigning (i, j) can
-    # only change the counts of that row and that column. Everything else stands.
-    if shift == 'R':
-        # A rest is inert for the rest of the row: it leaves shift_cnts alone, an
-        # 'R' neighbour fails none of H2/H3/H6, and the H5 walk already stopped at
-        # the unassigned cell exactly as it stops at a rest. So no other cell in
-        # this row can have changed and only day j's column needs rechecking.
-        if not can_work[i][j]:
-            # A leave cell only ever holds 'R'. It is not counted in free_cnt and
-            # never carried a 'B', so this assignment moved nothing at all.
-            return
-    else:
-        for y in range(D):
-            if roster[i][y] is None:
-                valid_cnt[i][y] = len(getValidShifts(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, y, max_shifts, m, a, e, N, D, days, Ns))
-
-    for x in range(N):
-        if roster[x][j] is None:
-            valid_cnt[x][j] = len(getValidShifts(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, x, j, max_shifts, m, a, e, N, D, days, Ns))
-
-def getUnAssignedVariable(roster, valid_cnt, N, D):
-    # MRV: valid_cnt is kept up to date incrementally, so picking the most
-    # constrained cell is a cheap scan instead of a full re-check of the grid.
-    # Returns (None, None) once every cell is assigned.
-    best_i, best_j, best_cnt = None, None, None
-    for i in range(N):
-        for j in range(D):
-            if roster[i][j] is not None:
-                continue
-            if best_cnt is None or valid_cnt[i][j] < best_cnt:
-                best_i, best_j, best_cnt = i, j, valid_cnt[i][j]
-                # 0 leaves nothing to try and 1 is forced, so stop looking
-                if best_cnt <= 1:
-                    return best_i, best_j
-
-    return best_i, best_j
-
-def getOrderedDomain(valid_shifts, daily_cnts, j, m, a, e, days):
-    # LCV: H4 is an exact cover, so rank a value by how much of day j's
-    # outstanding requirement it closes, and break ties by how much of the
-    # K budget it costs. isValid has already dropped anything that overshoots.
-    need_M = m - (daily_cnts[j]['M'] + daily_cnts[j]['B'])
-    need_A = a - (daily_cnts[j]['A'] + daily_cnts[j]['B'])
-    need_E = e - daily_cnts[j]['E']
-    need = {'M': need_M, 'A': need_A, 'E': need_E}
-    needs_b = days[j] == 'S' and daily_cnts[j]['B'] == 0
-    priority = {'B': 0, 'M': 1, 'A': 2, 'E': 3, 'R': 4}
-
-    def rank(shift):
-        if shift == 'B':
-            # 'B' closes a morning and an afternoon with one cell, so it is the
-            # cheapest cover when the day still needs both. It costs two shifts
-            # of the K budget though, hence the higher tie-break.
-            covers = (1 if need_M > 0 else 0) + (1 if need_A > 0 else 0)
-            return (0 if needs_b else -covers, 2, priority[shift])
-        if shift == 'R':
-            # Rest closes nothing, so it goes last unless the day is already full
-            if need_M <= 0 and need_A <= 0 and need_E <= 0:
-                return (0, 0, priority[shift])
-            return (1, 0, priority[shift])
-        return (-1 if need[shift] > 0 else 1, 1, priority[shift])
-
-    return sorted(valid_shifts, key=rank)
-
-def recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, valid_cnt, max_shifts, m, a, e, N, D, days, Ns, leaves, deadline):
-    # A node costs roughly (N + D) * 5 isValid calls, so one clock read per node
-    # is well under a percent of the work and needs no counter to amortise it.
-    if time.perf_counter() > deadline:
-        raise SearchTimeout()
-
-    i, j = getUnAssignedVariable(roster, valid_cnt, N, D)
-    if i is None:
-        # Base case: all variables assigned. Verify H4 (exact match) and H7.
-        for d_idx in range(D):
-            curr_M = daily_cnts[d_idx]['M'] + daily_cnts[d_idx]['B']
-            curr_A = daily_cnts[d_idx]['A'] + daily_cnts[d_idx]['B']
-            curr_E = daily_cnts[d_idx]['E']
-            if curr_M != m or curr_A != a or curr_E != e:
-                return None
-            
-            # H7: Every surgical day has at least one nurse assigned shift 'B'.
-            # 'B' is only in the domain of surgical nurses on 'S' days, so the
-            # day-level count is enough.
-            if days[d_idx] == 'S' and daily_cnts[d_idx]['B'] < 1:
-                return None
-        return roster  # All variables assigned and valid
-
-    # Forward checking: the most constrained cell has nothing left to try
-    if valid_cnt[i][j] == 0:
-        return None
-
-    # valid_shifts is built against this exact state, and every trial below
-    # restores it, so these values stay valid without re-checking them.
-    valid_shifts = getValidShifts(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, j, max_shifts, m, a, e, N, D, days, Ns)
-
-    for shift in getOrderedDomain(valid_shifts, daily_cnts, j, m, a, e, days):
-        assignShift(roster, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, domains, Ns, i, j, shift)
-        refreshValidCnts(valid_cnt, roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, j, shift, max_shifts, m, a, e, N, D, days, Ns)
-        result = recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, valid_cnt, max_shifts, m, a, e, N, D, days, Ns, leaves, deadline)
-        if result is not None:
-            return result  # Found a valid assignment
-        unAssignShift(roster, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, domains, Ns, i, j, shift)  # Backtrack
-        # Deeper levels restore what they touched, so undoing this row and
-        # column from the recovered state is enough to rewind valid_cnt.
-        refreshValidCnts(valid_cnt, roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, j, shift, max_shifts, m, a, e, N, D, days, Ns)
-
-    return None  # No valid assignment found
 
 def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
-    # The search recurses once per cell, so a 50 x 30 roster needs 1500 frames
-    # against Python's default limit of 1000.
-    sys.setrecursionlimit(max(1000, N * D + 1000))
+    """Greedy day-by-day construction, with backtracking over whole days.
 
+    A day is the unit of choice. For day j the greedy picks a full crew in one
+    step - it fills the scarcest role first and, within a role, spends the
+    least flexible nurses before the most flexible ones. Backtracking then
+    works over days rather than over individual cells, so the tree is D deep
+    instead of N*D deep. Restarts with randomised tie-breaking supply the
+    diversity that a single greedy pass cannot.
+    """
     # Keep a little of T back so there is always time to write the JSON out.
     deadline = START + T - min(1.0, max(0.2, 0.02 * T))
 
-    roster = [[None for _ in range(D)] for _ in range(N)]
-    domains = [[{'M', 'A', 'E', 'R', 'B'} for _ in range(D)] for _ in range(N)]
+    leave = [[leaves[i * D + j] == 'L' for j in range(D)] for i in range(N)]
 
-    # 1. Initialize Domains per cell (N x D)
+    # ---- static feasibility -------------------------------------------------
+    # A day needs m + a + e shift units. A 'B' pays two of them (one morning,
+    # one afternoon) with a single nurse, so it is the only way a day can be
+    # covered by fewer than m + a + e nurses.
+    for j in range(D):
+        free_today = sum(1 for i in range(N) if not leave[i][j])
+        surgical_today = sum(1 for i in range(Ns) if not leave[i][j])
+        if days[j] == 'S':
+            # H7 in the strict reading of the statement: an 'S' day must carry
+            # a B, and a B occupies one morning and one afternoon slot.
+            if surgical_today == 0 or m == 0 or a == 0 or max_shifts < 2:
+                return {}
+            if free_today < m + a + e - min(m, a):
+                return {}
+        elif free_today < m + a + e:
+            return {}
+
+    # nonleave[i][j]: working days still available to nurse i from day j on.
+    # surg_left[i][j]: the same restricted to 'S' days, where a surgical nurse
+    # can spend two shift units in one day.
+    nonleave = [[0] * (D + 1) for _ in range(N)]
+    surg_left = [[0] * (D + 1) for _ in range(N)]
     for i in range(N):
-        for j in range(D):
-            # H9: Leaves (leaves is length N*D; nurse i's day j is at index i*D + j)
-            if leaves[i * D + j] == 'L':
-                domains[i][j] = {'R'}
+        for j in range(D - 1, -1, -1):
+            free_day = 0 if leave[i][j] else 1
+            nonleave[i][j] = nonleave[i][j + 1] + free_day
+            surg_left[i][j] = surg_left[i][j + 1] + (
+                free_day if (i < Ns and days[j] == 'S') else 0)
+
+    # units_left[j]: shift units still owed from day j onward.
+    units_left = [0] * (D + 1)
+    for j in range(D - 1, -1, -1):
+        units_left[j] = units_left[j + 1] + m + a + e
+
+    # s_left[j]: surgical days from j on, i.e. B shifts still to be placed.
+    s_left = [0] * (D + 1)
+    for j in range(D - 1, -1, -1):
+        s_left[j] = s_left[j + 1] + (1 if days[j] == 'S' else 0)
+
+    roster = [['R'] * D for _ in range(N)]
+    used = [0] * N        # shift units spent, a B counting as two (H8)
+    streak = [0] * N      # consecutive working days ending yesterday (H5)
+
+    # How the greedy spends the K budget, flipped between restarts. -1 picks
+    # the nurse with the most budget left, spreading the work; +1 picks the
+    # one with the least left that still fits. Spreading suits a roomy
+    # instance, but when total demand nearly equals total capacity every nurse
+    # has to be filled to the brim and the tight fit is the one that works.
+    fit = [-1]
+
+    # Whether to keep surgical nurses out of ordinary roles, also flipped
+    # between restarts. Only a surgical nurse can take a B, and a B costs two
+    # units of their K, so on an instance with many surgical days the B shifts
+    # can consume nearly all the surgical budget. Spending any of it on an M,
+    # A or E that a general nurse could have covered then makes a later
+    # surgical day impossible to staff.
+    reserve = [False]
+
+    def options(j):
+        """Legal shifts for each nurse on day j, as a bit mask."""
+        opts = [0] * N
+        prev_day = j - 1
+        for i in range(N):
+            if leave[i][j] or streak[i] >= 5:
+                continue  # H9, and H5 forces a rest after five worked days
+            budget = max_shifts - used[i]
+            if budget <= 0:
+                continue  # H8
+            prev = roster[i][prev_day] if prev_day >= 0 else 'R'
+            mask = E_BIT
+            if prev != 'B':
+                mask |= A_BIT          # H6: after a B only R or E
+            if prev not in ('M', 'B', 'E'):
+                mask |= M_BIT          # H2 and H3
+                if budget >= 2 and i < Ns and days[j] == 'S':
+                    mask |= B_BIT      # H1, H4 (no B on a G day), H8
+            opts[i] = mask
+        return opts
+
+    def build_day(j, opts, nb, rng):
+        """Greedily pick a full crew for day j, or None if it cannot be filled.
+
+        nb is how many B shifts to use. Roles are filled scarcest first: a role
+        with barely enough eligible nurses must claim them before a roomier
+        role takes them away.
+        """
+        need = {'B': nb, 'M': m - nb, 'A': a - nb, 'E': e}
+        if need['M'] < 0 or need['A'] < 0:
+            return None
+
+        column = ['R'] * N
+        taken = [False] * N
+        pending = [s for s in ('B', 'M', 'A', 'E') if need[s] > 0]
+
+        while pending:
+            # Pick the role with the least slack between supply and demand.
+            target, target_pool, target_slack = None, None, None
+            for shift in pending:
+                bit = BIT[shift]
+                pool = [i for i in range(N) if not taken[i] and opts[i] & bit]
+                slack = len(pool) - need[shift]
+                if slack < 0:
+                    return None
+                if target_slack is None or slack < target_slack:
+                    target, target_pool, target_slack = shift, pool, slack
+
+            # Spend the least flexible nurses first and keep the versatile ones
+            # for the roles still to be filled; among equals, prefer whoever has
+            # the most of the K budget left and the shortest run of work days.
+            still_needed = 0
+            for shift in pending:
+                if shift != target:
+                    still_needed |= BIT[shift]
+
+            hold_back = reserve[0] and target != 'B' and s_left[j] > 0
+
+            def rank(i):
+                # A surgical nurse put into an ordinary role spends budget that
+                # only they can spend on a B. Worse, a B needs two units at
+                # once: taking a single unit from a nurse holding an even
+                # budget destroys a whole pair, while taking one from an odd
+                # budget costs nothing that a B could have used.
+                spends_b_budget = 0
+                if hold_back and i < Ns:
+                    spends_b_budget = 1 + (1 - (max_shifts - used[i]) % 2)
+                alternatives = bin(opts[i] & still_needed).count('1')
+                jitter = rng.random() if rng is not None else 0.0
+                return (spends_b_budget, alternatives,
+                        fit[0] * (max_shifts - used[i]), streak[i], jitter)
+
+            target_pool.sort(key=rank)
+            for i in target_pool[:need[target]]:
+                column[i] = target
+                taken[i] = True
+            pending.remove(target)
+
+        return column
+
+    def candidates(j, branch, rng):
+        """Up to `branch` distinct crews for day j, best greedy guess first."""
+        opts = options(j)
+        low = 1 if days[j] == 'S' else 0
+        high = min(m, a, sum(1 for i in range(N) if opts[i] & B_BIT)) \
+            if days[j] == 'S' else 0
+        if high < low:
+            return []
+
+        seen = set()
+        out = []
+        # More B shifts cover the same day with fewer nurses, so when the day is
+        # tight the extra B is what makes it fit.
+        for nb in range(low, high + 1):
+            for _ in range(branch):
+                column = build_day(j, opts, nb, rng)
+                if column is None:
+                    break
+                key = tuple(column)
+                if key not in seen:
+                    seen.add(key)
+                    out.append(column)
+                if len(out) >= branch:
+                    return out
+                if rng is None:
+                    break  # deterministic build, retrying yields the same crew
+        return out
+
+    def day_feasible(j, opts):
+        """Can day j be crewed at all from the nurses still available?
+
+        Choosing who covers which role is a bipartite matching, so Hall's
+        condition settles it exactly: for every set of roles, the nurses
+        eligible for at least one role in the set must cover their combined
+        demand. Counting units, as enough_capacity does, cannot see this - it
+        misses a last day whose morning slots have no one left who is allowed
+        to take a morning, and the search only finds out after walking there.
+        """
+        low = 1 if days[j] == 'S' else 0
+        high = min(m, a, sum(1 for i in range(N) if opts[i] & B_BIT)) \
+            if days[j] == 'S' else 0
+
+        for nb in range(low, high + 1):
+            need = (nb, m - nb, a - nb, e)
+            if need[1] < 0 or need[2] < 0:
                 continue
+            for subset in range(1, 16):
+                mask = 0
+                demand = 0
+                for role in range(4):
+                    if subset >> role & 1:
+                        mask |= ROLE_BIT[role]
+                        demand += need[role]
+                if demand <= 0:
+                    continue
+                supply = 0
+                for i in range(N):
+                    if opts[i] & mask:
+                        supply += 1
+                        if supply >= demand:
+                            break
+                if supply < demand:
+                    break
+            else:
+                return True  # this many B shifts leaves every role coverable
+        return False
 
-            # H1: General nurses cannot do 'B'
-            if i >= Ns:
-                domains[i][j].discard('B')
+    def apply_day(j, column):
+        for i in range(N):
+            shift = column[i]
+            roster[i][j] = shift
+            if shift == 'R':
+                streak[i] = 0
+            else:
+                streak[i] += 1
+                used[i] += 2 if shift == 'B' else 1
 
-            # Day type: General days ('G') cannot have 'B'
-            if days[j] == 'G':
-                domains[i][j].discard('B')
+    def enough_capacity(j):
+        """Can the days from j on still be paid for out of the K budgets?
 
-    for j in range(D):
-        cnt = sum(1 for nurse_idx in range(N) if leaves[nurse_idx * D + j] != 'L')
-        cntS = sum(1 for nurse_idx in range(Ns) if leaves[nurse_idx * D + j] != 'L')
+        Each nurse can spend at most one unit per available day, or two on an
+        'S' day where a surgical nurse may take a B. Both sides are counted in
+        shift units, so the comparison is a sound relaxation.
+        """
+        supply = 0
+        for i in range(N):
+            supply += min(max_shifts - used[i], nonleave[i][j] + surg_left[i][j])
+            if supply >= units_left[j]:
+                return True
+        return supply >= units_left[j]
 
-        # H7: 'S' days must have at least one surgical nurse available
-        if days[j] == 'S' and (cntS == 0 or cnt < max(m, a) + e):
-            return {}
-            
-        # On 'G' days: need at least m + a + e nurses
-        if days[j] == 'G' and cnt < m + a + e:
-            return {}
-            
-        
-    daily_cnts = [{'M': 0, 'A': 0, 'E': 0, 'B': 0, 'R': 0} for _ in range(D)]
-    shift_cnts = [0 for _ in range(N)]
+    def enough_b_capacity(j):
+        """Are there still enough spare pairs of K budget to cover the B shifts?
 
-    # b_capable[j]: unassigned surgical cells on day j that can still take 'B'.
-    b_capable = [sum(1 for i in range(Ns) if 'B' in domains[i][j]) for j in range(D)]
+        Every remaining surgical day needs its own B, and a B costs two units
+        from a single surgical nurse. Counting single units, as
+        enough_capacity does, happily walks into a run of surgical days where
+        every nurse has one unit left and nobody can afford the pair.
+        """
+        needed = s_left[j]
+        if needed == 0:
+            return True
+        supply = 0
+        for i in range(Ns):
+            supply += (max_shifts - used[i]) // 2
+            if supply >= needed:
+                return True
+        return False
 
-    # can_work[i][j]: the cell can hold a working shift (leave cells cannot).
-    can_work = [[bool(domains[i][j] - {'R'}) for j in range(D)] for i in range(N)]
-    # free_cnt[j]: unassigned cells on day j still able to take a working shift.
-    free_cnt = [sum(1 for i in range(N) if can_work[i][j]) for j in range(D)]
+    def search(j, branch, rng, budget):
+        if time.perf_counter() > deadline:
+            raise SearchTimeout()
+        if j == D:
+            return True
 
-    # valid_cnt[i][j]: how many shifts currently pass isValid for that cell.
-    valid_cnt = [[0 for _ in range(D)] for _ in range(N)]
-    for i in range(N):
-        for j in range(D):
-            valid_cnt[i][j] = len(getValidShifts(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, i, j, max_shifts, m, a, e, N, D, days, Ns))
+        for column in candidates(j, branch, rng):
+            saved_used = used[:]
+            saved_streak = streak[:]
+            apply_day(j, column)
+            # Reject a day whose successor is already impossible to crew, so
+            # the search fixes this day instead of discovering the dead end a
+            # day later with nothing left to change.
+            viable = enough_capacity(j + 1) and enough_b_capacity(j + 1) and (
+                j + 1 == D or day_feasible(j + 1, options(j + 1)))
+            if viable and search(j + 1, branch, rng, budget):
+                return True
+            used[:] = saved_used
+            streak[:] = saved_streak
+            for i in range(N):
+                roster[i][j] = 'R'
+            budget[0] -= 1
+            if budget[0] <= 0:
+                raise Restart()
 
-    # H7 is unsatisfiable up front if a surgical day has no candidate at all.
-    for j in range(D):
-        if days[j] == 'S' and b_capable[j] == 0:
-            return {}
+        return False
 
-    # Run the backtracking search
+    # ---- greedy first, then randomised restarts ----------------------------
+    # Attempt 0 is the plain greedy: one crew per day, no branching, so it
+    # either walks straight to a roster or fails almost immediately. Later
+    # attempts randomise the tie-breaks and widen the branching, and each is
+    # allowed twice the backtracks of the one before.
+    attempt = 0
     try:
-        res_roster = recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, b_capable, free_cnt, can_work, valid_cnt, max_shifts, m, a, e, N, D, days, Ns, leaves, deadline)
+        while time.perf_counter() < deadline:
+            # The first four attempts are the deterministic greedies, one per
+            # combination of the two strategy switches; everything after that
+            # randomises the tie-breaks on top of the same rotation.
+            rng = None if attempt < 4 else random.Random(0x5EED * attempt + 17)
+            fit[0] = -1 if attempt % 2 == 0 else 1
+            reserve[0] = bool((attempt // 2) % 2)
+            branch = 1 if attempt < 4 else min(attempt // 4 + 2, 6)
+            budget = [200 * (2 ** min(attempt // 4, 12))]
+            for i in range(N):
+                roster[i][:] = ['R'] * D
+            used = [0] * N
+            streak = [0] * N
+            try:
+                if search(0, branch, rng, budget):
+                    return {f"N{i}_{j}": roster[i][j]
+                            for i in range(N) for j in range(D)}
+            except Restart:
+                pass
+            attempt += 1
     except SearchTimeout:
         # A partial roster breaks the hard constraints, so it is worth nothing
         # here. An empty result is the only valid answer we can still give.
         return {}
 
-    if res_roster is None:
-        return {}
-        
-    # Format the valid roster into the required dictionary format
-    out_dict = {}
-    for i in range(N):
-        for j in range(D):
-            out_dict[f"N{i}_{j}"] = res_roster[i][j]
-            
-    return out_dict
+    return {}
 
 
-if __name__ == '__main__': 
+if __name__ == '__main__':
     import json
     N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves = parse_input(sys.argv[1])
     output_file = sys.argv[2]
@@ -368,4 +382,3 @@ if __name__ == '__main__':
 
     with open(output_file, 'w') as f:
         json.dump(res, f, indent=4)
-
