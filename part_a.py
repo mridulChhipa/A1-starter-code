@@ -141,9 +141,9 @@ def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
     def build_day(j, opts, nb, rng):
         """Greedily pick a full crew for day j, or None if it cannot be filled.
 
-        nb is how many B shifts to use. Roles are filled scarcest first: a role
-        with barely enough eligible nurses must claim them before a roomier
-        role takes them away.
+        nb is how many B shifts to use. Roles are filled scarcest first (MRV),
+        with ties going to the role that contends with the other unfilled roles
+        over the most nurses (degree heuristic).
         """
         need = {'B': nb, 'M': m - nb, 'A': a - nb, 'E': e}
         if need['M'] < 0 or need['A'] < 0:
@@ -154,16 +154,38 @@ def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
         pending = [s for s in ('B', 'M', 'A', 'E') if need[s] > 0]
 
         while pending:
-            # Pick the role with the least slack between supply and demand.
-            target, target_pool, target_slack = None, None, None
+            # MRV: the role with the least slack between supply and demand goes
+            # first, so a role that barely has enough eligible nurses claims
+            # them before a roomier role takes them away.
+            #
+            # Degree heuristic as the tie-break: among roles that are equally
+            # tight, prefer the one whose eligible nurses are most contested by
+            # the roles still unfilled. Its degree is the number of (nurse,
+            # other pending role) pairs it competes over - exactly the count of
+            # constraints it imposes on the remaining unassigned roles. Filling
+            # it first shrinks their pools the most, so a conflict surfaces now
+            # rather than after the roomier roles have spent the shared nurses.
+            pending_bits = 0
+            for shift in pending:
+                pending_bits |= BIT[shift]
+
+            target, target_pool, target_key = None, None, None
             for shift in pending:
                 bit = BIT[shift]
-                pool = [i for i in range(N) if not taken[i] and opts[i] & bit]
+                others = pending_bits & ~bit
+                pool = []
+                degree = 0
+                for i in range(N):
+                    if not taken[i] and opts[i] & bit:
+                        pool.append(i)
+                        degree += bin(opts[i] & others).count('1')
                 slack = len(pool) - need[shift]
                 if slack < 0:
                     return None
-                if target_slack is None or slack < target_slack:
-                    target, target_pool, target_slack = shift, pool, slack
+                # Least slack wins; higher degree breaks the tie.
+                key = (slack, -degree)
+                if target_key is None or key < target_key:
+                    target, target_pool, target_key = shift, pool, key
 
             # Spend the least flexible nurses first and keep the versatile ones
             # for the roles still to be filled; among equals, prefer whoever has
