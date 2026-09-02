@@ -1,17 +1,51 @@
 import sys
-import csv
 import time
-import random
+
+# csv, random and collections are deliberately not imported at module scope.
+# Each run of this program solves one instance, so interpreter start up
+# dominates the wall clock over a whole test suite: importing csv costs more
+# than the search does on a typical instance, because it pulls in re, enum
+# and functools behind it. random is imported only if the search gets as far
+# as a randomised restart, and csv only if the input is not the flat two line
+# file this assignment specifies.
 
 # Wall clock starts when the program is loaded, so reading the input counts
 # against the budget T just like the search does.
 START = time.perf_counter()
 
 # Shift bits, so a nurse's legal shifts for a day fit in one integer.
-M_BIT, A_BIT, E_BIT, B_BIT = 1, 2, 4, 8
-BIT = {'M': M_BIT, 'A': A_BIT, 'E': E_BIT, 'B': B_BIT}
+M_BIT, A_BIT, E_BIT, B_BIT, R_BIT = 1, 2, 4, 8, 16
+BIT = {'M': M_BIT, 'A': A_BIT, 'E': E_BIT, 'B': B_BIT, 'R': R_BIT}
+ALL_BITS = M_BIT | A_BIT | E_BIT | B_BIT | R_BIT
 # Roles in the order the day's demand tuple uses: B, M, A, E.
 ROLE_BIT = (B_BIT, M_BIT, A_BIT, E_BIT)
+
+# H2, H3 and H6 are binary constraints between a nurse's consecutive days, so
+# each nurse's row is a chain of variables and arc consistency applies to it
+# directly. FWD[v] is the set of values allowed on the next day when today
+# holds v; BWD[v] is the set allowed on the previous day. Read off the rules:
+#   H2  a morning (M or B) may not follow a morning
+#   H3  a morning may not follow an evening
+#   H6  a B may only be followed by R or E
+FWD = {
+    M_BIT: A_BIT | E_BIT | R_BIT,
+    A_BIT: ALL_BITS,
+    E_BIT: A_BIT | E_BIT | R_BIT,
+    B_BIT: E_BIT | R_BIT,
+    R_BIT: ALL_BITS,
+}
+BWD = {
+    M_BIT: A_BIT | R_BIT,
+    A_BIT: M_BIT | A_BIT | E_BIT | R_BIT,
+    E_BIT: ALL_BITS,
+    B_BIT: A_BIT | R_BIT,
+    R_BIT: ALL_BITS,
+}
+
+# How many days ahead the search re-runs AC-3 after committing a day. The
+# static pass before the search always covers the whole horizon; this bounds
+# only the per-node cost. 0 disables the in-search propagation.
+AC3_HORIZON = 8
 
 
 class SearchTimeout(Exception):
@@ -25,22 +59,42 @@ class Restart(Exception):
     pass
 
 
-def parse_input(input_csv):
-    with open(input_csv, 'r') as f:
-        reader = csv.DictReader(f)
-        row = next(reader)
+def read_row(input_csv):
+    """The instance as a dict of column name to raw string.
 
-        N = int(row['N'])
-        D = int(row['D'])
-        N_s = int(row['N_s'])
-        N_g = int(row['N_g'])
-        m = int(row['m'])
-        a = int(row['a'])
-        e = int(row['e'])
-        T = float(row['T'])
-        days = row['days']
-        max_shifts = int(row['K'])
-        leaves = row['leaves']
+    The file is a header line and one data line with no quoting, so a split
+    on commas reads it exactly. Anything that does not match that shape is
+    handed to the csv module instead - correct first, fast on the shape every
+    instance in this assignment actually has.
+    """
+    with open(input_csv, 'r') as f:
+        text = f.read()
+
+    lines = [line for line in text.splitlines() if line.strip()]
+    if len(lines) >= 2:
+        header = [name.strip() for name in lines[0].split(',')]
+        values = [value.strip() for value in lines[1].split(',')]
+        if len(header) == len(values):
+            return dict(zip(header, values))
+
+    import csv
+    with open(input_csv, 'r') as f:
+        return next(csv.DictReader(f))
+
+
+def parse_input(input_csv):
+    row = read_row(input_csv)
+    N = int(row['N'])
+    D = int(row['D'])
+    N_s = int(row['N_s'])
+    N_g = int(row['N_g'])
+    m = int(row['m'])
+    a = int(row['a'])
+    e = int(row['e'])
+    T = float(row['T'])
+    days = row['days']
+    max_shifts = int(row['K'])
+    leaves = row['leaves']
     return N, D, N_s, N_g, m, a, e, T, days, max_shifts, leaves
 
 
@@ -88,6 +142,15 @@ def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
             surg_left[i][j] = surg_left[i][j + 1] + (
                 free_day if (i < Ns and days[j] == 'S') else 0)
 
+    # work_cap[j]: the most days any nurse can work from day j on. H5 puts at
+    # least one rest in every six consecutive days, so a stretch of L days
+    # splits into L // 6 disjoint six day blocks that each cost a rest. Without
+    # this the capacity bound below believes a nurse is available every day.
+    work_cap = [0] * (D + 1)
+    for j in range(D + 1):
+        span = D - j
+        work_cap[j] = span - span // 6
+
     # units_left[j]: shift units still owed from day j onward.
     units_left = [0] * (D + 1)
     for j in range(D - 1, -1, -1):
@@ -97,6 +160,119 @@ def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
     s_left = [0] * (D + 1)
     for j in range(D - 1, -1, -1):
         s_left[j] = s_left[j + 1] + (1 if days[j] == 'S' else 0)
+
+    # ---- arc consistency ----------------------------------------------------
+    # Domains are per cell (nurse, day) and hold bit masks over M/A/E/B/R.
+    # Note that R supports every neighbour in both directions, so a domain
+    # still holding R propagates nothing: AC-3 only bites once something has
+    # forced R out. H7 is what does that - on a surgical day with a single
+    # possible carrier for the B, that cell collapses to {B}, and the chain
+    # then squeezes the days on either side of it.
+
+    def revise(dom, i, j, d, table):
+        """Drop values at (i, j) with no support in the neighbour at j + d.
+
+        Returns 1 if the domain shrank, -1 if it was wiped out, 0 otherwise.
+        """
+        cur = dom[i][j]
+        neighbour = dom[i][j + d]
+        kept = 0
+        rest = cur
+        while rest:
+            v = rest & -rest
+            rest ^= v
+            if table[v] & neighbour:
+                kept |= v
+        if kept == cur:
+            return 0
+        dom[i][j] = kept
+        return 1 if kept else -1
+
+    def ac3(dom, start, stop, seeds=None):
+        """Enforce arc consistency on the chains over days [start, stop).
+
+        With seeds given, only the arcs pointing at those cells are queued:
+        the domains are assumed arc consistent apart from the seeded changes,
+        which is what makes the in-search re-runs affordable.
+        """
+        # A plain list walked with a head index rather than a deque: the order
+        # is still first in first out, and AC-3 terminates because a domain
+        # can only shrink as many times as it has values.
+        queue = []
+        if seeds is None:
+            for i in range(N):
+                for j in range(start, stop - 1):
+                    queue.append((i, j, 1))
+                    queue.append((i, j + 1, -1))
+        else:
+            for i, j in seeds:
+                if j - 1 >= start:
+                    queue.append((i, j - 1, 1))
+                if j + 1 < stop:
+                    queue.append((i, j + 1, -1))
+
+        head = 0
+        while head < len(queue):
+            i, j, d = queue[head]
+            head += 1
+            k = j + d
+            if k < start or k >= stop:
+                continue
+            outcome = revise(dom, i, j, d, FWD if d == 1 else BWD)
+            if outcome < 0:
+                return False  # empty domain, nothing here can be extended
+            if outcome:
+                # This domain lost a value, so re-enforce the arcs coming in.
+                if j - 1 >= start:
+                    queue.append((i, j - 1, 1))
+                if j + 1 < stop:
+                    queue.append((i, j + 1, -1))
+        return True
+
+    def propagate(dom, start, stop, seeds=None):
+        """AC-3 to a fixpoint, interleaved with the H7 cardinality rule."""
+        if not ac3(dom, start, stop, seeds):
+            return False
+        while True:
+            forced = []
+            for j in range(start, stop):
+                if days[j] != 'S':
+                    continue
+                carrier, count = -1, 0
+                for i in range(Ns):
+                    if dom[i][j] & B_BIT:
+                        count += 1
+                        if count > 1:
+                            break
+                        carrier = i
+                if count == 0:
+                    return False  # H7 has no carrier left for this day
+                if count == 1 and dom[carrier][j] != B_BIT:
+                    # Only one nurse can still take this day's B, so they must.
+                    dom[carrier][j] = B_BIT
+                    forced.append((carrier, j))
+            if not forced:
+                return True
+            # A forced B removes R, which is exactly what lets the chain move.
+            if not ac3(dom, start, stop, forced):
+                return False
+
+    # Static domains from the unary constraints: H9 leaves, H1 (only surgical
+    # nurses take B) and H4 (no B on a general day).
+    static_dom = []
+    for i in range(N):
+        row = []
+        for j in range(D):
+            if leave[i][j]:
+                row.append(R_BIT)
+            elif i < Ns and days[j] == 'S':
+                row.append(ALL_BITS)
+            else:
+                row.append(ALL_BITS & ~B_BIT)
+        static_dom.append(row)
+
+    if not propagate(static_dom, 0, D):
+        return {}
 
     roster = [['R'] * D for _ in range(N)]
     used = [0] * N        # shift units spent, a B counting as two (H8)
@@ -117,8 +293,14 @@ def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
     # surgical day impossible to staff.
     reserve = [False]
 
-    def options(j):
-        """Legal shifts for each nurse on day j, as a bit mask."""
+    def options(j, dom=None):
+        """Legal shifts for each nurse on day j, as a bit mask.
+
+        dom supplies the arc consistent domains to intersect with; it defaults
+        to the static ones computed before the search.
+        """
+        if dom is None:
+            dom = static_dom
         opts = [0] * N
         prev_day = j - 1
         for i in range(N):
@@ -135,8 +317,52 @@ def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
                 mask |= M_BIT          # H2 and H3
                 if budget >= 2 and i < Ns and days[j] == 'S':
                     mask |= B_BIT      # H1, H4 (no B on a G day), H8
-            opts[i] = mask
+            opts[i] = mask & dom[i][j]
         return opts
+
+    def lookahead(start):
+        """Re-propagate days start onward from the state after day start - 1.
+
+        Returns the refined domains, or None when a domain is wiped out and
+        the day just committed therefore cannot lead anywhere.
+        """
+        stop = min(D, start + AC3_HORIZON)
+        if stop <= start:
+            return static_dom
+
+        dom = [row[:] for row in static_dom]
+        seeds = []
+        for i in range(N):
+            row = dom[i]
+            budget = max_shifts - used[i]
+            if budget <= 0:
+                # H8 is spent, so every day left for this nurse is a rest.
+                for y in range(start, stop):
+                    if row[y] != R_BIT:
+                        row[y] = R_BIT
+                        seeds.append((i, y))
+            elif budget == 1:
+                # A B costs two units at once, so it no longer fits anywhere.
+                for y in range(start, stop):
+                    if row[y] & B_BIT:
+                        row[y] &= ~B_BIT
+                        if not row[y]:
+                            return None
+                        seeds.append((i, y))
+            if streak[i] >= 5 and row[start] != R_BIT:
+                row[start] = R_BIT     # H5 forces a rest after five worked days
+                seeds.append((i, start))
+            # The committed day constrains the first open one through H2/H3/H6.
+            pinned = row[start] & FWD[BIT[roster[i][start - 1]]]
+            if pinned != row[start]:
+                if not pinned:
+                    return None
+                row[start] = pinned
+                seeds.append((i, start))
+
+        if not propagate(dom, start, stop, seeds):
+            return None
+        return dom
 
     def build_day(j, opts, nb, rng):
         """Greedily pick a full crew for day j, or None if it cannot be filled.
@@ -219,9 +445,8 @@ def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
 
         return column
 
-    def candidates(j, branch, rng):
+    def candidates(j, branch, rng, opts):
         """Up to `branch` distinct crews for day j, best greedy guess first."""
-        opts = options(j)
         low = 1 if days[j] == 'S' else 0
         high = min(m, a, sum(1 for i in range(N) if opts[i] & B_BIT)) \
             if days[j] == 'S' else 0
@@ -247,45 +472,6 @@ def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
                     break  # deterministic build, retrying yields the same crew
         return out
 
-    def day_feasible(j, opts):
-        """Can day j be crewed at all from the nurses still available?
-
-        Choosing who covers which role is a bipartite matching, so Hall's
-        condition settles it exactly: for every set of roles, the nurses
-        eligible for at least one role in the set must cover their combined
-        demand. Counting units, as enough_capacity does, cannot see this - it
-        misses a last day whose morning slots have no one left who is allowed
-        to take a morning, and the search only finds out after walking there.
-        """
-        low = 1 if days[j] == 'S' else 0
-        high = min(m, a, sum(1 for i in range(N) if opts[i] & B_BIT)) \
-            if days[j] == 'S' else 0
-
-        for nb in range(low, high + 1):
-            need = (nb, m - nb, a - nb, e)
-            if need[1] < 0 or need[2] < 0:
-                continue
-            for subset in range(1, 16):
-                mask = 0
-                demand = 0
-                for role in range(4):
-                    if subset >> role & 1:
-                        mask |= ROLE_BIT[role]
-                        demand += need[role]
-                if demand <= 0:
-                    continue
-                supply = 0
-                for i in range(N):
-                    if opts[i] & mask:
-                        supply += 1
-                        if supply >= demand:
-                            break
-                if supply < demand:
-                    break
-            else:
-                return True  # this many B shifts leaves every role coverable
-        return False
-
     def apply_day(j, column):
         for i in range(N):
             shift = column[i]
@@ -299,13 +485,22 @@ def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
     def enough_capacity(j):
         """Can the days from j on still be paid for out of the K budgets?
 
-        Each nurse can spend at most one unit per available day, or two on an
-        'S' day where a surgical nurse may take a B. Both sides are counted in
-        shift units, so the comparison is a sound relaxation.
+        Each nurse can spend at most one unit per day they actually work, or
+        two on an 'S' day where a surgical nurse may take a B. The days they
+        can work are bounded by their leaves and by H5 through work_cap. Both
+        sides are counted in shift units, so the comparison is a sound
+        relaxation: falling short here proves there is no roster.
         """
         supply = 0
         for i in range(N):
-            supply += min(max_shifts - used[i], nonleave[i][j] + surg_left[i][j])
+            workable = nonleave[i][j]
+            if work_cap[j] < workable:
+                workable = work_cap[j]
+            # A B is worth a second unit, but only on an 'S' day actually worked.
+            extra = surg_left[i][j]
+            if workable < extra:
+                extra = workable
+            supply += min(max_shifts - used[i], workable + extra)
             if supply >= units_left[j]:
                 return True
         return supply >= units_left[j]
@@ -328,22 +523,29 @@ def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
                 return True
         return False
 
-    def search(j, branch, rng, budget):
+    def search(j, branch, rng, budget, opts):
         if time.perf_counter() > deadline:
             raise SearchTimeout()
         if j == D:
             return True
 
-        for column in candidates(j, branch, rng):
+        for column in candidates(j, branch, rng, opts):
             saved_used = used[:]
             saved_streak = streak[:]
             apply_day(j, column)
-            # Reject a day whose successor is already impossible to crew, so
-            # the search fixes this day instead of discovering the dead end a
-            # day later with nothing left to change.
-            viable = enough_capacity(j + 1) and enough_b_capacity(j + 1) and (
-                j + 1 == D or day_feasible(j + 1, options(j + 1)))
-            if viable and search(j + 1, branch, rng, budget):
+            # Forward checking: reject a day whose successor is already out of
+            # reach, so the search fixes this day instead of discovering the
+            # dead end a day later with nothing left to change. A domain wiped
+            # out by AC-3 anywhere in the horizon condemns it just as surely.
+            nxt = None
+            viable = enough_capacity(j + 1) and enough_b_capacity(j + 1)
+            if viable and j + 1 < D:
+                dom = lookahead(j + 1)
+                if dom is None:
+                    viable = False
+                else:
+                    nxt = options(j + 1, dom)
+            if viable and search(j + 1, branch, rng, budget, nxt):
                 return True
             used[:] = saved_used
             streak[:] = saved_streak
@@ -360,13 +562,23 @@ def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
     # either walks straight to a roster or fails almost immediately. Later
     # attempts randomise the tie-breaks and widen the branching, and each is
     # allowed twice the backtracks of the one before.
+    # The bounds above never ran before the first day was committed, so an
+    # instance that is short of capacity outright used to be rediscovered by
+    # every restart in turn until the deadline. Check it once, up front.
+    if not enough_capacity(0) or not enough_b_capacity(0):
+        return {}
+
     attempt = 0
     try:
         while time.perf_counter() < deadline:
             # The first four attempts are the deterministic greedies, one per
             # combination of the two strategy switches; everything after that
             # randomises the tie-breaks on top of the same rotation.
-            rng = None if attempt < 4 else random.Random(0x5EED * attempt + 17)
+            if attempt < 4:
+                rng = None
+            else:
+                import random
+                rng = random.Random(0x5EED * attempt + 17)
             fit[0] = -1 if attempt % 2 == 0 else 1
             reserve[0] = bool((attempt // 2) % 2)
             branch = 1 if attempt < 4 else min(attempt // 4 + 2, 6)
@@ -376,7 +588,7 @@ def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
             used = [0] * N
             streak = [0] * N
             try:
-                if search(0, branch, rng, budget):
+                if search(0, branch, rng, budget, options(0)):
                     return {f"N{i}_{j}": roster[i][j]
                             for i in range(N) for j in range(D)}
             except Restart:
@@ -390,8 +602,37 @@ def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
     return {}
 
 
+SAFE = set('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-')
+
+
+def dump_json(res, output_file):
+    """Write the roster as JSON without importing the json module.
+
+    Keys look like N3_12 and values are single shift letters, so nothing here
+    needs escaping and the text can be assembled directly. Importing json to
+    write it costs more than solving a typical instance does, because json
+    pulls in re, enum and functools. Anything outside that alphabet falls back
+    to the real encoder rather than risk emitting a malformed file.
+    """
+    plain = all(
+        isinstance(k, str) and isinstance(v, str)
+        and not (set(k) - SAFE) and not (set(v) - SAFE)
+        for k, v in res.items())
+
+    with open(output_file, 'w') as f:
+        if not plain:
+            import json
+            json.dump(res, f, indent=4)
+            return
+        if not res:
+            f.write('{}')
+            return
+        f.write('{\n')
+        f.write(',\n'.join('    "%s": "%s"' % pair for pair in res.items()))
+        f.write('\n}')
+
+
 if __name__ == '__main__':
-    import json
     N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves = parse_input(sys.argv[1])
     output_file = sys.argv[2]
 
@@ -402,5 +643,4 @@ if __name__ == '__main__':
     except Exception:
         res = {}
 
-    with open(output_file, 'w') as f:
-        json.dump(res, f, indent=4)
+    dump_json(res, output_file)
