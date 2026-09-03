@@ -1,5 +1,12 @@
 import sys
 import csv
+import time
+
+start = time.perf_counter()
+
+class SearchTimeout(Exception):
+    # Raised to unwind the search when the budget T runs out.
+    pass
 
 def parse_input(input_csv):
     with open(input_csv, 'r') as f:
@@ -38,7 +45,7 @@ def unAssignShift(roster, daily_cnts, shift_cnts, i, j, shift):
     if shift == 'B':
         shift_cnts[i] -= 1
 
-def isValid(roster, daily_cnts, shift_cnts, i, j, shift, max_shifts, m, a, e, N, D):
+def isValid(roster, daily_cnts, shift_cnts, i, j, shift, max_shifts, m, a, e, N, D, days, Ns):
     # H8: Check K-limit (max_shifts per nurse)
     cost = 0
     if shift != 'R':
@@ -91,26 +98,54 @@ def isValid(roster, daily_cnts, shift_cnts, i, j, shift, max_shifts, m, a, e, N,
             if all(d_val is not None and d_val != 'R' for d_val in window):
                 return False
 
+    # H4 look-ahead: with the variables filled day-major, only the nurses still
+    # unassigned on day j are left to cover it, so reject now if they cannot make
+    # the counts come out at exactly m/a/e.
+    need_M = m - (current_M + (1 if shift in ('M', 'B') else 0))
+    need_A = a - (current_A + (1 if shift in ('A', 'B') else 0))
+    need_E = e - (current_E + (1 if shift == 'E' else 0))
+    left = sum(1 for n in range(N) if n != i and roster[n][j] is None)
+    # A 'B' pays for one 'M' and one 'A' with a single nurse, but only a surgical
+    # nurse still to come on an 'S' day can take one.
+    surg_left = any(roster[n][j] is None for n in range(Ns) if n != i)
+    pair = min(need_M, need_A) if (days[j] == 'S' and surg_left) else 0
+    if need_M + need_A + need_E - pair > left:
+        return False
+
+    # H7: every surgery day needs a working surgical nurse, so reject once no
+    # surgical nurse is working and none is left to become one.
+    if days[j] == 'S' and shift == 'R' and not surg_left:
+        if not any(roster[n][j] not in (None, 'R') for n in range(Ns) if n != i):
+            return False
+
     return True
 
-def getUnAssignedVariables(roster, domains):
-    unassigned = []
-    for i in range(len(roster)):
-        for j in range(len(roster[0])):
-            if roster[i][j] is None:
-                unassigned.append((i, j, len(domains[i][j])))
-
-    # Sort by the size of the domain (smallest first)
-    unassigned.sort(key=lambda x: x[2])
-    return [(i, j) for i, j, _ in unassigned]
+def getUnAssignedVariable(roster, N, D, shift_cnts):
+    # Day-major order: a day is finished before the next one starts, so the daily
+    # coverage counts are complete early and a bad day is caught near the top of
+    # the tree instead of at a leaf.
+    for j in range(D):
+        # Within the day, the nurse with the most K budget left goes first. Work
+        # shifts are tried before 'R', so this spreads the load instead of
+        # burning the low numbered nurses out and backtracking to notice.
+        best = None
+        for i in range(N):
+            if roster[i][j] is None and (best is None or shift_cnts[i] < shift_cnts[best]):
+                best = i
+        if best is not None:
+            return best, j
+    return None
 
 def getOrderedDomain(i, j, domains):
     priority = {'B': 0, 'M': 1, 'A': 2, 'E': 3, 'R': 4}
     return sorted(list(domains[i][j]), key=lambda val: priority.get(val, 5))
 
-def recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, max_shifts, m, a, e, N, D, days, Ns, leaves):
-    unassigned_vars = getUnAssignedVariables(roster, domains)
-    if not unassigned_vars:
+def recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, max_shifts, m, a, e, N, D, days, Ns, leaves, end):
+    if time.perf_counter() > end:
+        raise SearchTimeout()
+
+    var = getUnAssignedVariable(roster, N, D, shift_cnts)
+    if var is None:
         # Base case: all variables assigned. Verify H4 (exact match) and H7.
         for d_idx in range(D):
             current_M = daily_cnts[d_idx]['M'] + daily_cnts[d_idx]['B']
@@ -125,13 +160,13 @@ def recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, max_shifts, m, 
                     return None
         return roster  # All variables assigned and valid
 
-    i, j = unassigned_vars[0]  # Get the first unassigned variable
+    i, j = var  # Get the first unassigned variable
     ordered_domain = getOrderedDomain(i, j, domains)
 
     for shift in ordered_domain:
-        if isValid(roster, daily_cnts, shift_cnts, i, j, shift, max_shifts, m, a, e, N, D):
+        if isValid(roster, daily_cnts, shift_cnts, i, j, shift, max_shifts, m, a, e, N, D, days, Ns):
             assignShift(roster, daily_cnts, shift_cnts, i, j, shift)
-            result = recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, max_shifts, m, a, e, N, D, days, Ns, leaves)
+            result = recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, max_shifts, m, a, e, N, D, days, Ns, leaves, end)
             if result is not None:
                 return result  # Found a valid assignment
             unAssignShift(roster, daily_cnts, shift_cnts, i, j, shift)  # Backtrack
@@ -139,6 +174,9 @@ def recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, max_shifts, m, 
     return None  # No valid assignment found
 
 def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
+    # One recursion level per cell, so the default limit is not enough for a big grid.
+    sys.setrecursionlimit(max(1000, N * D + 100))
+
     roster = [[None for _ in range(D)] for _ in range(N)]
     domains = [[{'M', 'A', 'E', 'R', 'B'} for _ in range(D)] for _ in range(N)]
 
@@ -174,8 +212,12 @@ def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
     daily_cnts = [{'M': 0, 'A': 0, 'E': 0, 'B': 0, 'R': 0} for _ in range(D)]
     shift_cnts = [0 for _ in range(N)]
 
-    # Run the backtracking search
-    res_roster = recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, max_shifts, m, a, e, N, D, days, Ns, leaves)
+    # Run the backtracking search, keeping a little of T back to write the JSON out.
+    end = start + T - min(1.0, max(0.2, 0.02 * T))
+    try:
+        res_roster = recurseAndBacktrack(roster, domains, daily_cnts, shift_cnts, max_shifts, m, a, e, N, D, days, Ns, leaves, end)
+    except SearchTimeout:
+        return {}
 
     if res_roster is None:
         return {}

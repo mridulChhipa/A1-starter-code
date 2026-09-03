@@ -15,36 +15,25 @@ class Restart(Exception):
     # Raised when an attempt exceeds its backtrack budget; the greedy re-runs.
     pass
 
-def read_row(input_csv):
-    with open(input_csv, 'r') as f:
-        text = f.read()
-
-    lines = [line for line in text.splitlines() if line.strip()]
-    if len(lines) >= 2:
-        header = [name.strip() for name in lines[0].split(',')]
-        values = [value.strip() for value in lines[1].split(',')]
-        if len(header) == len(values):
-            return dict(zip(header, values))
-
-    with open(input_csv, 'r') as f:
-        return next(csv.DictReader(f))
-
-
 def parse_input(input_csv):
-    row = read_row(input_csv)
-    N = int(row['N'])
-    D = int(row['D'])
-    N_s = int(row['N_s'])
-    N_g = int(row['N_g'])
-    m = int(row['m'])
-    a = int(row['a'])
-    e = int(row['e'])
-    T = float(row['T'])
-    days = row['days']
-    max_shifts = int(row['K'])
-    leaves = row['leaves']
+    """Reads the CSV and initializes problem variables."""
+    with open(input_csv, 'r') as f:
+        reader = csv.DictReader(f)
+        row = next(reader)
+        print(row)
+    
+        N = int(row['N'])
+        D = int(row['D'])
+        N_s = int(row['N_s'])
+        N_g = int(row['N_g'])
+        m = int(row['m'])
+        a = int(row['a'])
+        e = int(row['e'])
+        T = float(row['T'])
+        days = row['days']
+        max_shifts = int(row['K'])
+        leaves = row['leaves']
     return N, D, N_s, N_g, m, a, e, T, days, max_shifts, leaves
-
 
 def solve(N, D, Ns, Ng, m, a, e, T, days, max_shifts, leaves):
     # Keep a little of T back so there is always time to write the JSON out.
