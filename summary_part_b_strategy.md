@@ -6,174 +6,150 @@
 Part B has two phases:
 
 1. **Phase 1 — feasibility.** Reuse the Part A day-by-day backtracking solver to obtain *any* valid roster.
-2. **Phase 2 — soft-cost optimisation.** Improve that roster with a **stochastic hill climber + iterated local search** over **same-day nurse swaps**, which by construction preserves all hard constraints on the day.
+2. **Phase 2 — soft-cost optimisation.** Improve that roster with a **stochastic hill climber + iterated local search (ILS)** over **same-day nurse swaps**, which by construction preserves all daily-cover hard constraints. It stops the instant it can *prove* optimality (cost = an admissible lower bound), otherwise after a long dry spell, otherwise at the deadline.
 
 ---
 
 ## 1. Phase 1 — feasibility (copy of Part A)
 
-- The whole Part A solver is embedded in `part_b.py` with **one change**: `solve(...)` now takes an explicit `deadline` and returns the roster as a `list[list[str]]` (or `None`) instead of a JSON-ready dict. This lets Phase 2 mutate the same structure in place.
-- Same bitmask domains, same AC-3 + H7-cardinality propagation, same MRV/degree/LCV-ish day-crew builder, same `enough_capacity` / `enough_b_capacity` lower bounds, same restart schedule. See [`summary_part_a_strategy.md`](summary_part_a_strategy.md) for details.
-- Deadline handling matches Part A: `deadline = START + T − min(1.0, max(0.2, 0.02*T))`. Whatever time is left after Phase 1 becomes the improvement budget.
+- The whole Part A solver is embedded in `part_b.py` with **one change**: `solve(...)` takes an explicit `deadline` and returns the roster as a `list[list[str]]` (or `None`) instead of a JSON dict, so Phase 2 can mutate it in place.
+- Same bitmask domains, AC-3 + H7-cardinality propagation, MRV/degree/LCV-ish crew builder, `enough_capacity`/`enough_b_capacity` bounds, restart schedule. See [`summary_part_a_strategy.md`](summary_part_a_strategy.md).
+- **Deadline / I/O reserve:** `deadline = START + T − min(1.0, max(0.3, 0.02*T))`. The reserve (0.3 s … 1.0 s) guarantees time to write the JSON. Because `solve()` returns on the *first* valid roster, whatever time is left becomes the Phase 2 budget automatically.
 
 ---
 
-## 2. Soft cost — algebraic form actually used
+## 2. Soft cost — the algebraic form used
 
-The handout's cost is
-$$
-\mathcal{C} = 9\sum_i \tfrac{1}{3}\big[(C_{i,M}-\mu_i)^2 + (C_{i,A}-\mu_i)^2 + (C_{i,E}-\mu_i)^2\big]
-$$
-
-The code uses the equivalent integer form:
+The handout cost `C = 9 Σ_i (1/3)[(C_{i,M}−μ_i)² + (C_{i,A}−μ_i)² + (C_{i,E}−μ_i)²]` is computed in the equivalent integer form
 
 ```python
 cost_of(cm, ca, ce) = 3*(cm*cm + ca*ca + ce*ce) - (cm + ca + ce)**2
 ```
 
-This is `3 * variance-of-counts` scaled to integers, so no floats are needed in the inner loop.
+which, by the identity `3(x²+y²+z²) − (x+y+z)² = (x−y)² + (y−z)² + (x−z)²`, equals the **sum of squared pairwise imbalances** of a nurse's M/A/E counts:
 
-Counts are maintained per nurse in three arrays `cM[i]`, `cA[i]`, `cE[i]`. A `B` contributes `(1, 1, 0)`; `R` contributes `(0, 0, 0)`.
+```
+cost_of(cM,cA,cE) = (cM−cA)² + (cA−cE)² + (cM−cE)²
+```
+
+Counts are held per nurse in `cM[i], cA[i], cE[i]`; a `B` contributes `(1,1,0)`, `R` contributes `(0,0,0)`.
 
 ---
 
-## 3. Neighbourhood — same-day swap
+## 3. Admissible lower bound (used to prove optimality)
 
-The single move used is:
+`lower_bound(N, D, m, a, e, K)` returns a value `lb ≤ C*` (the true optimum), so **`best == lb` proves optimality**.
 
-> Pick a day `j` and two nurses `i1, i2` on that day; **swap** `roster[i1][j]` with `roster[i2][j]`.
+Two ingredients:
 
-Why this specific move:
+1. **Column totals are fixed by H4.** Every valid roster has exactly `TM = m·D` mornings, `TA = a·D` afternoons, `TE = e·D` evenings in total (a `B` is one of each). For integers `d_i` with a fixed sum `S`, `Σ d_i²` is minimised by spreading as evenly as possible:
+   `even_sq(S) = (N−r)·b² + r·(b+1)²` where `b, r = divmod(|S|, N)`.
+   Summing the three pairwise terms:
+   `lb_pair = even_sq(TM−TA) + even_sq(TA−TE) + even_sq(TM−TE)`.
+2. **`K < 3` bound.** If no nurse can reach a balanced `(k,k,k)` with `k>0`, every working nurse costs ≥ 2 and at least `⌈U/K⌉` nurses must work (`U = (m+a+e)·D`), giving `lb_K = 2·⌈U/K⌉`.
 
-- The day's per-type demand (how many `M/A/E/B` on day j) is a **multiset that is unchanged by swapping two nurses on that day**.
-- Therefore **H4** (exact `m/a/e` daily cover), the "no B on a G day" rule, and **H7** (each S day has a B) are automatically preserved. They are never re-checked.
-- Only **per-nurse** constraints can break, and they are checked incrementally on the two touched cells before the swap is accepted:
-  - **H1** — a `B` may only sit on a surgical nurse (checked when the shift being moved is `B`).
-  - **H2, H3, H6** — checked by `place_ok(prev, v, next)` for both `(i1, j)` and `(i2, j)`. Neighbours don't change; only the value at column `j` does.
-  - **H5** — checked by `h5_ok(i, j, v)` only when an `R` is being replaced with a working shift (the only direction that can create a 6-day working stretch). All 6-day windows containing `j` are examined.
-  - **H8** — cheap arithmetic check on `sum + unit(new) − unit(old) ≤ K` for each of the two nurses.
-  - **H9** — cells on leave are filtered out via `day_nurses[j]` (nurses with `leaves[i*D+j] == 'L'` never enter the pool for day `j`).
+`lb = max(lb_pair, lb_K)`. Worked examples: `test1 → 36` (= optimum), `test2 → 24` (= optimum), `test3 → 18` (= optimum, via `lb_K`), `ctest1 → 60` (optimum is 96, so *not* provable → keep searching).
 
-Because H4/H7 are structurally preserved and the others are checked before every swap, **every accepted swap yields another valid roster**. Interrupting the hill climb at any time leaves the current best as a valid answer.
+---
+
+## 4. Neighbourhood — same-day swap
+
+The single move is:
+
+> Pick a day `j` and two nurses `i1, i2` free on that day; **swap** `roster[i1][j]` with `roster[i2][j]`.
+
+- The day's per-type demand is a **multiset unchanged by swapping two nurses on that day**, so **H4** (exact `m/a/e`), the "no B on a G day" rule, and **H7** (each S day has a B) are auto-preserved and never re-checked.
+- Only **per-nurse** constraints can break; they are checked incrementally on the two touched cells in `eval_swap`:
+  - **H1** — a `B` may only move onto a surgical nurse.
+  - **H2, H3, H6** — `place_ok(prev, v, nxt)` for `(i1,j)` and `(i2,j)`; neighbours are unchanged.
+  - **H5** — `h5_ok(i, j, v)` only when an `R` becomes a working shift (the only direction that can create a 6-day stretch).
+  - **H8** — `sum + unit(new) − unit(old) ≤ K` for each nurse.
+  - **H9** — leave cells are excluded up front (`day_nurses[j]` / `nurse_days[i]`), so they are never touched.
+
+**Every accepted swap yields a valid roster.** Interrupting Phase 2 at any moment leaves a valid answer.
 
 ### Incremental cost delta
-
-Only `i1` and `i2` change:
-
-```
-Δ = (cost_of(new cM[i1], cA[i1], cE[i1]) − cost_of(old cM[i1], cA[i1], cE[i1]))
-  + (cost_of(new cM[i2], cA[i2], cE[i2]) − cost_of(old cM[i2], cA[i2], cE[i2]))
-```
-
-O(1) work per candidate swap — no need to recompute the whole cost.
+Only `i1, i2` change, so `Δ = Δcost(i1) + Δcost(i2)` in O(1) per candidate.
 
 ---
 
-## 4. Move selection — greedy over one random nurse
+## 5. Move selection — imbalance-biased nurse, greedy partner
 
-At each iteration:
+`active = [i for i in range(N) if nurse_days[i]]` (nurses with ≥1 non-leave day). Each iteration:
 
-1. Pick a **random day** `j = randrange(D)`.
-2. Pick a **random nurse** `i1` from `day_nurses[j]` (which excludes leave cells).
-3. Scan **all other nurses** `i2` on that same day; compute the swap delta.
-4. Track two candidates:
-   - `best_i2` — the swap with the **smallest negative delta** (best improvement).
-   - `side_i2` — the first **zero-delta** feasible swap seen (a plateau move).
-5. Decide:
-   - If a strictly improving swap exists → take it, reset the stall counter.
-   - Else if a zero-delta move exists → take it with **probability `P_SIDE = 0.25`** (plateau walk); otherwise increment the stall counter.
-   - Else → increment the stall counter.
+1. **Choose the nurse `i1` by tournament selection biased toward imbalance.** Sample `TOURN = 3` nurses uniformly from `active` and keep the one with the largest own cost `cost_of(cM,cA,cE)` (= its pairwise imbalance). Imbalanced nurses are where a rebalancing swap removes the most cost; the tournament keeps randomness so structurally-stuck nurses (e.g. surgical B-carriers) don't monopolise the search. Larger `TOURN` ⇒ greedier.
+2. **Pick a random non-leave day** `j` for `i1` (`nurse_days[i1]`).
+3. **Greedy over the partner:** scan all `i2 ∈ day_nurses[j]`, compute the swap delta, and track
+   - `best_i2` — the strictly-best improving swap, and
+   - `side_i2` — the first zero-delta (plateau) swap.
+4. **Accept:** if an improving swap exists, take it; else take a plateau swap with probability `P_SIDE = 0.25`; else count a "fail".
 
-So it's a **first-improvement + best-of-day hybrid**: random `(j, i1)`, but greedy over the second nurse. Random-restart-of-neighbourhood, greedy-inside.
-
-**No random *worsening* moves are ever taken.** The only source of randomness in accepted moves is (a) the plateau probability, (b) the random `(j, i1)` seed, (c) the perturbation kicks (see §5).
+So it is **best-improvement over the second nurse**, with the *first* nurse chosen by imbalance. No random *worsening* move is ever accepted outside a kick.
 
 ---
 
-## 5. Iterated Local Search — when it "kicks"
+## 6. Iterated Local Search — kicks
 
-Two counters:
+Counters: `fails` (steps since last improvement), `kicks_idle` (kicks since last improvement).
+`KICK_AFTER = max(120, 10·N)`.
 
-- `fails` — steps since the last strictly improving move.
-- `KICK_AFTER = max(120, 10 * N)` — stall threshold.
+When `fails ≥ KICK_AFTER`:
+1. **Restore** roster + counts to the best-so-far and set `cur = best`.
+2. **Perturb** with `3 + randrange(5)` (3–7) random *legal* same-day swaps (each validated by `eval_swap`, up to 40 trials).
+3. `fails = 0`, `kicks_idle += 1`, resume greedy descent.
 
-When `fails >= KICK_AFTER`:
-
-1. **Restore** the roster and count arrays to the **best-so-far** (`best_roster`, `best_cM/A/E`) and set `cur = best`.
-   → this is the "return to the best" part of Iterated Local Search.
-2. **Perturb**: apply `kicks = 3 + randrange(5)` (i.e. 3 to 7) **random legal same-day swaps**, sampled with up to `40` trials to find that many valid ones.
-   Each perturbation swap is validated by `eval_swap`, so the roster remains valid; its cost is *not* required to improve.
-3. Reset `fails = 0` and resume greedy hill climbing from that perturbed roster.
-
-This is the only mechanism that lets the search **escape local minima**. There are no simulated-annealing-style probabilistic worsening acceptances outside the kick.
+This is the only escape from local minima; there is no SA-style probabilistic worsening.
 
 ---
 
-## 6. Stopping conditions
+## 7. Stopping conditions
 
-The optimisation loop terminates as soon as any of:
+The loop ends as soon as **any** holds:
 
-1. **Optimal reached** — `best == 0`. This is the global minimum of `C` and no further improvement is possible.
-2. **Deadline hit** — every 256 iterations the code checks `time.perf_counter() > deadline`; if so, break.
-3. **Initial-state shortcut** — before the loop, if `best == 0` already or the deadline is already past, return immediately.
+1. **Provably optimal** — `best ≤ lb`. Checked before the loop and right after each new best. This is the big early-out (e.g. test1/2/3 finish in ~0.15 s).
+2. **Deadline** — checked every 128 iterations: `time.perf_counter() > deadline`.
+3. **Conservative stagnation stop** — also every 128 iterations: `now − last_improve > stall_limit` **and** `kicks_idle ≥ KICK_STOP`, with
+   `stall_limit = max(2.0, 0.4·(deadline − START)) ≈ 0.4·T` and `KICK_STOP = 40`.
+   I.e. give up early only after ~40 % of the budget with **zero** improvement *and* ≥ 40 diversifying kicks.
 
-`deadline` here is the *same* deadline Phase 1 used. So Phase 2 keeps running until `T − ~1s` is exhausted, then returns the best roster it has ever seen.
+A guard `if lb > best: lb = 0` disables the bound if it is ever (buggily) above the current cost, so we can never stop too early by mistake. Any exception is swallowed at top level; the Phase-1 roster is still valid.
 
-There is **no cap on iterations** and **no "give up after X kicks"** — as long as time remains, the ILS keeps kicking.
+**Why stop before the deadline?** In Part B *cost is primary and runtime is only a tie-break*. So we stop early only when (a) cost is provably optimal, or (b) the search has clearly converged. The `0.4` fraction is the knob: lower ⇒ reclaim more runtime (better tie-break), higher ⇒ protect cost harder.
 
-Any exception during hill climbing is swallowed at the top level (`try/except Exception`) — the roster from Phase 1 is guaranteed still valid, so the worst case just returns that.
+**Optimality risk of the stagnation stop (rough).** Between kicks the code does full best-improvement descent, so at stall time we are at a *true local optimum of the 1-swap neighbourhood* (any single improving swap would already have been taken — the whole neighbourhood is re-scanned `≈ 0.8·κ·T/(D·N²) ≫ 1` times, κ a machine constant). Suboptimality therefore requires a strictly better basin reachable only by a ≥2-swap move, missed by the `m` idle kicks. The number of idle kicks scales as
+`m ≈ (0.4·T · iters_per_sec) / (10·N) ∝ T / N²` (on this machine `m ≈ 10⁵·T/N²`),
+and the miss probability is `≈ (1−p)^m ≈ exp(−p·m)` for per-kick escape probability `p`. So the risk **rises with N** (fewer kicks) and **falls with T** — a larger `T` makes the early stop *safer*, not riskier, because we run proportionally more kicks before quitting.
 
 ---
 
-## 7. State bookkeeping
+## 8. State bookkeeping
 
-Data kept in lockstep with `roster`:
-
-| Structure   | Purpose |
+| Structure | Purpose |
 |---|---|
-| `roster[i][j]` | the current shift matrix (mutated in place) |
-| `cM[i], cA[i], cE[i]` | per-nurse M/A/E counts, updated inside `do_swap` |
-| `best_roster`, `best_cM/A/E`, `best` | best-so-far snapshot for the ILS restore |
-| `cur` | current cost, updated by adding `Δ` after each swap |
-| `day_nurses[j]` | pre-filtered list of non-leave nurses for day j (built once) |
-| `leave[i][j]` | precomputed boolean leave matrix |
+| `roster[i][j]` | current shift matrix (mutated in place) |
+| `cM[i], cA[i], cE[i]` | per-nurse M/A/E counts, updated in `do_swap` |
+| `best_roster`, `best_cM/A/E`, `best` | best-so-far snapshot for ILS restore |
+| `cur` | current cost, updated by `+Δ` per swap |
+| `day_nurses[j]` | non-leave nurses available on day j |
+| `nurse_days[i]` | non-leave days available to nurse i |
+| `active` | nurses with ≥1 non-leave day (tournament pool) |
+| `last_improve`, `kicks_idle` | drive the stagnation stop |
+| `lb` | admissible lower bound for the optimality early-out |
 
-Constants:
-
-- `MORN = {'M', 'B'}` — shifts counting as morning for H2/H3.
-- `REST_OK = {'R', 'E'}` — shifts allowed to follow a `B` (H6).
-- `CONTRIB` — `(m, a, e)` contribution of each shift letter.
-- `UNIT` — H8 shift-unit cost per letter (`B = 2`, `R = 0`, else `1`).
-
-RNG is `random.Random(seed=0xC0FFEE)` (fixed seed → deterministic runs by default).
+Constants: `MORN={'M','B'}`, `REST_OK={'R','E'}`, `CONTRIB` (per-letter `(m,a,e)`), `UNIT` (H8 units, `B=2`, `R=0`, else 1), `P_SIDE=0.25`, `TOURN=3`, `KICK_AFTER=max(120,10N)`, `KICK_STOP=40`. RNG `random.Random(0xC0FFEE)` (deterministic).
 
 ---
 
-## 8. Answers to the direct questions
+## 9. Answers to the direct questions
 
-**Q. How are you modifying the states?**
-By **swapping two nurses' shifts on a single day**. Nothing else. Because same-day swaps preserve the day's shift-type multiset, all daily-cover constraints (H4, H7) are auto-preserved; per-nurse constraints (H1, H2, H3, H5, H6, H8, H9) are checked incrementally on just the two touched cells before the swap is accepted.
+**How are states modified?** By swapping two nurses' shifts on one day — nothing else. Same-day swaps preserve the day's shift multiset, so H4/H7 are free; H1/H2/H3/H5/H6/H8/H9 are checked incrementally on the two cells.
 
-**Q. Are you taking random choices for restart?**
-Partially:
+**How are nurses chosen?** `i1` by a size-3 tournament biased toward the most *imbalanced* nurse (largest own `(cM−cA)²+(cA−cE)²+(cM−cE)²`); `i2` greedily as the best-improving partner on a random day of `i1`.
 
-- The **move selection itself is not random-worsening** — hill climbing only descends (or optionally sidesteps on plateaus with `P_SIDE = 0.25`).
-- The **stall-kick (Iterated Local Search)** is random: after `max(120, 10*N)` non-improving steps, jump back to the best roster and apply **3–7 random legal same-day swaps** as a perturbation, then continue.
-- The (day, first-nurse) pair sampled each iteration is uniformly random from valid cells.
-- The RNG is seeded (`0xC0FFEE`), so a given input produces a reproducible run.
-
-**Q. When do you stop looking for more?**
-The optimisation phase stops when **any of these** is true:
-
-1. `best == 0` — provably optimal, no further improvement possible.
-2. `time.perf_counter() > deadline` — the per-instance budget `T` (minus a small I/O reserve) has run out.
-3. An unexpected exception occurs — swallowed, and the best roster so far is returned.
-
-There is **no iteration cap** and **no "stagnation for N kicks then quit"** — as long as time remains, kicks keep firing.
+**When do you stop?** (1) `best ≤ lb` — provably optimal; (2) deadline; (3) stagnation: ≈0.4·T with no improvement **and** ≥40 idle kicks. Cost is primary, so early stops happen only when optimal or clearly converged.
 
 ---
 
-## 9. One-line summary
+## 10. One-line summary
 
-**Phase 1**: reuse Part A to get any valid roster.
-**Phase 2**: descend the soft cost with a **stochastic hill climber** over **same-day nurse swaps** (which trivially preserve daily-cover constraints), plateau-walk with probability 0.25, and escape stalls via **Iterated Local Search kicks** (3–7 random legal swaps from the best-so-far), until either `cost = 0` or the deadline hits.
+**Phase 1**: reuse Part A for any valid roster. **Phase 2**: descend the soft cost with a **stochastic hill climber** over **same-day swaps** (which preserve daily cover for free), choosing the nurse to fix by **imbalance-biased tournament** and its partner by **best improvement**, plateau-walking with prob 0.25 and escaping stalls with **ILS kicks**, and stopping the moment cost meets an **admissible lower bound** (provably optimal) — otherwise after a long, well-diversified dry spell, otherwise at the deadline.

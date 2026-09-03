@@ -854,14 +854,20 @@ if __name__ == '__main__':
         roster = None
 
     if roster:
+        # Keep the untouched, already-valid Part A roster as a guaranteed
+        # fallback. Optimisation only ever swaps within a day and re-checks the
+        # per-nurse constraints, so it can only return an equally-valid roster
+        # of no-higher cost; but if anything unexpected goes wrong we still ship
+        # this correct (if unoptimised) roster rather than fail.
+        backup = [row[:] for row in roster]
         lb = lower_bound(N, D, m, a, e, max_shifts)
         try:
             roster = hill_climb(roster, N, D, Ns, max_shifts, leaves, deadline,
                                 lb=lb)
         except Exception:
-            # Any failure here still leaves a valid (if unoptimised) roster,
-            # because every swap applied so far preserved all hard constraints.
-            pass
+            roster = backup
+        if not roster:
+            roster = backup
         res = {"N%d_%d" % (i, j): roster[i][j]
                for i in range(N) for j in range(D)}
     else:
